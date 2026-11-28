@@ -138,11 +138,11 @@ def _run(path: Path) -> str:
     if not lines:
         parts.append("<p>No turns.</p>")
     events = [_event_object(line) for line in lines]
-    paired = _pair_calls_with_results(events)
+    paired, unmatched = _pair_calls_with_results(events)
     parts.extend(
-        _turn(index, event, pairs)
-        for index, (event, pairs) in enumerate(
-            zip(events, paired, strict=True), start=1
+        _turn(index, event, pairs, extra)
+        for index, (event, pairs, extra) in enumerate(
+            zip(events, paired, unmatched, strict=True), start=1
         )
     )
     return "".join(parts)
@@ -159,17 +159,20 @@ def _event_object(line: str) -> dict[str, object] | None:
     return None
 
 
-_Pair = tuple[dict[str, object], dict[str, object] | None]
+_Pair = tuple[dict[str, object], dict[str, object] | None, str]
 
 
 def _turn(
     index: int,
     event: dict[str, object] | None,
     pairs: list[_Pair],
+    unmatched: list[dict[str, object]],
 ) -> str:
     """Render one turn, or a short note when the line is not an object.
 
-    ``pairs`` are this turn's tool calls and the results matched by id.
+    ``pairs`` are this turn's tool calls and a result for each, with a
+    label when the result was matched by order. ``unmatched`` are tool
+    results that first appear on this turn and matched no call.
     """
     if not isinstance(event, dict):
         return f"<h2>Turn {index}</h2><p>This line is not valid JSON.</p>"
@@ -188,7 +191,7 @@ def _turn(
     )
     return (
         f"<h2>Turn {index}</h2>{body}{_tools_block(event)}"
-        f"{_tool_sections(pairs)}{raw_block}"
+        f"{_tool_sections(pairs, unmatched)}{raw_block}"
     )
 
 
@@ -208,16 +211,22 @@ def _tools_block(event: dict[str, object]) -> str:
 
 def _pair_calls_with_results(
     events: list[dict[str, object] | None],
-) -> list[list[_Pair]]:
-    """Match each tool call to the result that shares its id, or ``None``."""
+) -> tuple[list[list[_Pair]], list[list[dict[str, object]]]]:
+    """Match calls to results by id, then fill what is left in order.
+
+    The second list is results that matched no call, one group per turn.
+    """
     results = _tool_results(events)
-    return [
+    paired = [
         [
-            (call, _take_result(results, call.get("tool_call_id")))
+            (call, _take_result(results, call.get("tool_call_id")), "")
             for call in _assistant_calls(event)
         ]
         for event in events
     ]
+    unmatched: list[list[dict[str, object]]] = [[] for _turn in events]
+    _fill_by_order(paired, results, unmatched)
+    return paired, unmatched
 
 
 def _assistant_calls(event: dict[str, object] | None) -> list[dict[str, object]]:
@@ -229,56 +238,84 @@ def _assistant_calls(event: dict[str, object] | None) -> list[dict[str, object]]
     return [call for call in calls if isinstance(call, dict)]
 
 
-def _tool_results(events: list[dict[str, object] | None]) -> list[dict[str, object]]:
-    """Return tool messages new since the previous turn.
+def _tool_results(
+    events: list[dict[str, object] | None],
+) -> list[tuple[int, dict[str, object]]]:
+    """Return each new tool message and the turn that added it.
 
     Each turn's ``messages_sent`` replays the full history, so only the
     tail past the previous length is new.
     """
-    results: list[dict[str, object]] = []
+    found: list[tuple[int, dict[str, object]]] = []
     previous_length = 0
-    for event in events:
+    for turn_index, event in enumerate(events):
         messages = event.get("messages_sent") if isinstance(event, dict) else None
         if not isinstance(messages, list):
             continue
         start = previous_length if previous_length <= len(messages) else 0
         previous_length = len(messages)
-        results.extend(
-            message
+        found.extend(
+            (turn_index, message)
             for message in messages[start:]
             if isinstance(message, dict) and message.get("role") == "tool"
         )
-    return results
+    return found
 
 
 def _take_result(
-    results: list[dict[str, object]],
+    results: list[tuple[int, dict[str, object]]],
     call_id: object,
 ) -> dict[str, object] | None:
     """Remove the first result whose ``tool_call_id`` equals ``call_id``."""
     if not isinstance(call_id, str) or call_id == "":
         return None
-    for index, result in enumerate(results):
+    for index, item in enumerate(results):
+        result = item[1]
         if result.get("tool_call_id") == call_id:
-            return results.pop(index)
+            results.pop(index)
+            return result
     return None
 
 
-def _tool_sections(pairs: list[_Pair]) -> str:
-    """Render tool calls and the results matched to them."""
-    if not pairs:
+def _fill_by_order(
+    paired: list[list[_Pair]],
+    results: list[tuple[int, dict[str, object]]],
+    unmatched: list[list[dict[str, object]]],
+) -> None:
+    """Give each open call the next result, and keep what no call takes.
+
+    An order match is labelled. A leftover stays on the turn that added it.
+    """
+    for turn in paired:
+        for index, (call, result, _label) in enumerate(turn):
+            if result is not None or not results:
+                continue
+            taken = results.pop(0)[1]
+            turn[index] = (call, taken, "matched by order")
+    for turn_index, result in results:
+        unmatched[turn_index].append(result)
+
+
+def _tool_sections(
+    pairs: list[_Pair],
+    unmatched: list[dict[str, object]],
+) -> str:
+    """Render tool calls, paired results, and results that matched no call."""
+    if not pairs and not unmatched:
         return ""
     call_blocks: list[str] = []
     result_blocks: list[str] = []
-    for call, result in pairs:
+    for call, result, label in pairs:
         call_blocks.append(f"<div>{_call_block(call)}</div>")
-        result_blocks.append(f"<div>{_result_block(result)}</div>")
-    return (
-        "<h3>Tool calls</h3>"
-        + "".join(call_blocks)
-        + "<h3>Tool results</h3>"
-        + "".join(result_blocks)
-    )
+        result_blocks.append(f"<div>{_result_block(result, label)}</div>")
+    for result in unmatched:
+        result_blocks.append(f"<div>{_result_block(result, 'matched no call')}</div>")
+    parts: list[str] = []
+    if call_blocks:
+        parts.append("<h3>Tool calls</h3>" + "".join(call_blocks))
+    if result_blocks:
+        parts.append("<h3>Tool results</h3>" + "".join(result_blocks))
+    return "".join(parts)
 
 
 def _call_block(call: dict[str, object]) -> str:
@@ -290,13 +327,15 @@ def _call_block(call: dict[str, object]) -> str:
     )
 
 
-def _result_block(result: dict[str, object] | None) -> str:
-    """Render one tool result. A call that was not run is null."""
+def _result_block(result: dict[str, object] | None, label: str) -> str:
+    """Render one tool result. None is null. ``label`` says how it paired."""
     if result is None:
         return "<pre>null</pre>"
+    note = f"<p>{_escape(label)}</p>" if label else ""
     return (
         f"<h4>{_escape(result.get('tool_name'))}</h4>"
         f"<p>{_escape(result.get('tool_call_id'))}</p>"
+        f"{note}"
         f"<pre>{_escape(result.get('content'))}</pre>"
     )
 
