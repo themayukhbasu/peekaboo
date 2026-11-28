@@ -25,23 +25,26 @@ from peekaboo.run import run
 from peekaboo.tools.read_file import read_file
 
 
-def _tool_call(call_id: str, path: str) -> dict[str, object]:
-    """One harness tool call, the shape ``run`` writes on ``assistant``."""
-    return {
-        "tool_name": "read_file",
-        "tool_call_id": call_id,
-        "arguments": {"path": path},
-    }
+def _tool_call(call_id: str | None, path: str) -> dict[str, object]:
+    """One harness tool call, the shape ``run`` writes on ``assistant``.
+
+    ``call_id`` ``None`` omits ``tool_call_id``.
+    """
+    call: dict[str, object] = {"tool_name": "read_file", "arguments": {"path": path}}
+    if call_id is not None:
+        call["tool_call_id"] = call_id
+    return call
 
 
-def _tool_result(call_id: str, content: str) -> dict[str, str]:
-    """One tool-role message, the shape ``run`` appends to ``messages_sent``."""
-    return {
-        "role": "tool",
-        "content": content,
-        "tool_name": "read_file",
-        "tool_call_id": call_id,
-    }
+def _tool_result(call_id: str | None, content: str) -> dict[str, str]:
+    """One tool-role message, the shape ``run`` appends to ``messages_sent``.
+
+    ``call_id`` ``None`` omits ``tool_call_id``.
+    """
+    result = {"role": "tool", "content": content, "tool_name": "read_file"}
+    if call_id is not None:
+        result["tool_call_id"] = call_id
+    return result
 
 
 def _recorded(
@@ -313,6 +316,103 @@ class PeekTests(unittest.TestCase):
         got = _turn_results(page, 1)
         self.assertIn("call_only", page.split("<h3>Tool calls</h3>", 1)[1])
         self.assertIn("<pre>null</pre>", got)
+
+    def test_three_turns_without_ids_follow_result_order(self) -> None:
+        """Each call with no id shows the next new result, not a replay."""
+        first_turn = (
+            [_tool_call(None, "a.txt")],
+            [_tool_result(None, "RESULT-A")],
+        )
+        second_turn = (
+            [_tool_call(None, "b.txt")],
+            [_tool_result(None, "RESULT-B")],
+        )
+        page = self._page(_agent_jsonl([first_turn, second_turn]))
+        one = _turn_results(page, 1)
+        two = _turn_results(page, 2)
+        self.assertIn("RESULT-A", one)
+        self.assertIn("matched by order", one)
+        self.assertNotIn("RESULT-B", one)
+        self.assertIn("RESULT-B", two)
+        self.assertIn("matched by order", two)
+        self.assertNotIn("RESULT-A", two)
+
+    def test_present_and_absent_ids_in_one_turn(self) -> None:
+        """An id match stays unmarked. A call with no id takes the rest."""
+        calls = [
+            _tool_call("call_a", "a.txt"),
+            _tool_call(None, "b.txt"),
+            _tool_call("call_c", "c.txt"),
+        ]
+        results = [
+            _tool_result("call_a", "RESULT-A"),
+            _tool_result(None, "RESULT-NO-ID"),
+            _tool_result("call_c", "RESULT-C"),
+        ]
+        got = _turn_results(self._page(_agent_jsonl([(calls, results)])), 1)
+        blocks = got.split("<div>")
+        self.assertIn("RESULT-A", blocks[1])
+        self.assertNotIn("matched by order", blocks[1])
+        self.assertIn("RESULT-NO-ID", blocks[2])
+        self.assertIn("matched by order", blocks[2])
+        self.assertIn("RESULT-C", blocks[3])
+        self.assertNotIn("matched by order", blocks[3])
+
+    def test_a_different_id_is_marked_matched_by_order(self) -> None:
+        """A result whose id matches nothing is shown under the call."""
+        got = _turn_results(
+            self._page(
+                _agent_jsonl(
+                    [
+                        (
+                            [_tool_call("call_a", "a.txt")],
+                            [_tool_result("zzz", "ORPHAN <file>")],
+                        )
+                    ]
+                )
+            ),
+            1,
+        )
+        self.assertIn("ORPHAN", got)
+        self.assertIn("zzz", got)
+        self.assertIn("matched by order", got)
+        self.assertIn("&lt;file&gt;", got)
+        self.assertNotIn("<file>", got)
+        self.assertNotIn("<pre>null</pre>", got)
+
+    def test_extra_results_say_they_matched_no_call(self) -> None:
+        """A result left over is shown on the turn that added it."""
+        page = self._page(
+            _agent_jsonl(
+                [
+                    (
+                        [_tool_call("call_a", "a.txt")],
+                        [
+                            _tool_result("call_a", "RESULT-A"),
+                            _tool_result("call_extra", "EXTRA"),
+                        ],
+                    )
+                ]
+            )
+        )
+        first = _turn_results(page, 1)
+        second = _turn_results(page, 2)
+        self.assertIn("RESULT-A", first)
+        self.assertNotIn("EXTRA", first)
+        self.assertNotIn("matched by order", first)
+        self.assertIn("EXTRA", second)
+        self.assertIn("matched no call", second)
+        self.assertNotIn("RESULT-A", second)
+
+    def test_an_id_less_call_with_nothing_left_shows_null(self) -> None:
+        """Order fills one call. The call with no result left shows null."""
+        calls = [_tool_call(None, "a.txt"), _tool_call(None, "b.txt")]
+        got = _turn_results(
+            self._page(_agent_jsonl([(calls, [_tool_result(None, "ONLY")])])),
+            1,
+        )
+        self.assertLess(got.index("ONLY"), got.index("<pre>null</pre>"))
+        self.assertEqual(got.count("matched by order"), 1)
 
     def test_requests_stay_inside_the_runs_directory(self) -> None:
         """Traversal and symlinks cannot read a file outside the runs directory."""
