@@ -25,6 +25,42 @@ from peekaboo.run import run
 from peekaboo.tools.read_file import read_file
 
 
+def _tool_call(call_id: str, path: str) -> dict[str, object]:
+    """One harness tool call, the shape ``run`` writes on ``assistant``."""
+    return {
+        "tool_name": "read_file",
+        "tool_call_id": call_id,
+        "arguments": {"path": path},
+    }
+
+
+def _tool_result(content: str, call_id: str) -> dict[str, str]:
+    """One tool-role message, the shape ``run`` appends to ``messages_sent``."""
+    return {
+        "role": "tool",
+        "content": content,
+        "tool_name": "read_file",
+        "tool_call_id": call_id,
+    }
+
+
+def _recorded(
+    messages: list[object],
+    assistant: dict[str, object],
+    stop_reason: str = "tool_calls",
+) -> dict[str, object]:
+    """One agent turn object with the harness keys ``run`` writes."""
+    return {
+        "model": "llama3.2",
+        "messages_sent": messages,
+        "assistant": assistant,
+        "stop_reason": stop_reason,
+        "error": None,
+        "raw_response": None,
+        "tools": [{"name": "read_file", "description": "Read.", "parameters": {}}],
+    }
+
+
 def _event(content: str, reply: str, raw: object) -> str:
     """Return one chat-shaped JSONL line. Chat omits ``tools``."""
     return json.dumps(
@@ -128,6 +164,8 @@ class PeekTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
         self.assertNotIn("read_file", body)
         self.assertNotIn("<h3>Tools</h3>", body)
+        self.assertNotIn("<h3>Tool calls</h3>", body)
+        self.assertNotIn("<h3>Tool results</h3>", body)
         self.assertNotIn("<details open", body)
         self.assertEqual(body.count("<details>"), 2)
         self.assertLess(body.index("<details>"), body.index("RAW-ONE"))
@@ -169,6 +207,89 @@ class PeekTests(unittest.TestCase):
         self.assertNotIn("done_reason", tools)
         self.assertNotIn("function", tools)
         self.assertEqual(page.count("<h3>Tools</h3>"), 2)
+        calls = page.split("<h3>Tool calls</h3>", 1)[1].split(
+            "<h3>Tool results</h3>", 1
+        )[0]
+        results = page.split("<h3>Tool results</h3>", 1)[1].split("<h2>", 1)[0]
+        self.assertIn("call_a1b2c3d4", calls)
+        self.assertIn("a.txt", calls)
+        self.assertIn("call_a1b2c3d4", results)
+        self.assertIn("PEEK-FILE-TEXT", results)
+
+    def test_tool_results_follow_the_call_id(self) -> None:
+        """A later result is shown with the call that shares its id."""
+        calls = [_tool_call("call_second", "b.txt"), _tool_call("call_first", "a.txt")]
+        sent = [
+            {"role": "system", "content": "You may call read_file."},
+            {"role": "user", "content": "Read both."},
+        ]
+        asked = {"role": "assistant", "content": "", "tool_calls": calls}
+        first = _recorded(sent, asked)
+        second = _recorded(
+            [
+                *sent,
+                asked,
+                _tool_result("FIRST-RESULT", "call_first"),
+                _tool_result("SECOND-RESULT", "call_second"),
+            ],
+            {"role": "assistant", "content": "done"},
+            "stop",
+        )
+        page = self._page("\n".join(json.dumps(event) for event in (first, second)))
+        results = page.split("<h3>Tool results</h3>", 1)[1].split("<h2>", 1)[0]
+        self.assertLess(results.index("SECOND-RESULT"), results.index("FIRST-RESULT"))
+        self.assertLess(results.index("call_second"), results.index("SECOND-RESULT"))
+        self.assertLess(results.index("SECOND-RESULT"), results.index("call_first"))
+
+    def test_unmatched_ids_fall_back_to_order(self) -> None:
+        """Results whose ids match nothing follow the call order."""
+        event = _recorded(
+            [
+                {"role": "user", "content": "go"},
+                _tool_result("ORDER-ONE <file>", "zzz"),
+                _tool_result("ORDER-TWO", "aaa"),
+            ],
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tool_call("call_left", "one.txt"),
+                    _tool_call("call_right", "two.txt"),
+                ],
+            },
+        )
+        page = self._page(json.dumps(event) + "\n")
+        results = page.split("<h3>Tool results</h3>", 1)[1].split("<details>", 1)[0]
+        self.assertLess(results.index("ORDER-ONE"), results.index("ORDER-TWO"))
+        self.assertIn("&lt;file&gt;", results)
+        self.assertNotIn("<file>", results)
+        self.assertNotIn("<pre>null</pre>", results)
+
+    def test_a_call_with_no_result_shows_null(self) -> None:
+        """A recorded call that was not run shows a null result."""
+        event = _recorded(
+            [{"role": "user", "content": "go"}],
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_tool_call("call_only", "a.txt")],
+            },
+            "max_turns",
+        )
+        page = self._page(json.dumps(event) + "\n")
+        results = page.split("<h3>Tool results</h3>", 1)[1].split("<details>", 1)[0]
+        self.assertIn("call_only", page.split("<h3>Tool calls</h3>", 1)[1])
+        self.assertIn("<pre>null</pre>", results)
+
+    def _page(self, text: str) -> str:
+        """Serve one JSONL run and return its HTML."""
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory)
+            (runs / "run.jsonl").write_text(text, encoding="utf-8")
+            with _Peek(runs) as peek:
+                status, body = peek.get("/runs/run.jsonl")
+        self.assertEqual(status, 200)
+        return body
 
     def test_requests_stay_inside_the_runs_directory(self) -> None:
         """Traversal and symlinks cannot read a file outside the runs directory."""

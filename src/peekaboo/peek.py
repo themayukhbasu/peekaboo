@@ -137,16 +137,34 @@ def _run(path: Path) -> str:
     parts = [f'<p><a href="/">Runs</a></p><h1>{title}</h1>']
     if not lines:
         parts.append("<p>No turns.</p>")
-    parts.extend(_turn(index, line) for index, line in enumerate(lines, start=1))
+    events = [_event_object(line) for line in lines]
+    paired = _pair_tool_uses(events)
+    parts.extend(
+        _turn(index, event, pairs)
+        for index, (event, pairs) in enumerate(
+            zip(events, paired, strict=True), start=1
+        )
+    )
     return "".join(parts)
 
 
-def _turn(index: int, line: str) -> str:
-    """Render one turn, or a short note when the line is not an object."""
+def _event_object(line: str) -> dict[str, object] | None:
+    """Return the JSON object on ``line``, or ``None`` when it is not one."""
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
-        event = None
+        return None
+    if isinstance(event, dict):
+        return event
+    return None
+
+
+def _turn(
+    index: int,
+    event: dict[str, object] | None,
+    pairs: list[tuple[dict[str, object], dict[str, object] | None]],
+) -> str:
+    """Render one turn, or a short note when the line is not an object."""
     if not isinstance(event, dict):
         return f"<h2>Turn {index}</h2><p>This line is not valid JSON.</p>"
     raw = event.get("raw_response")
@@ -162,7 +180,7 @@ def _turn(index: int, line: str) -> str:
     raw_block = (
         f"<details><summary>Raw response</summary><pre>{_escape(shown)}</pre></details>"
     )
-    return f"<h2>Turn {index}</h2>{body}{_tools_block(event)}{raw_block}"
+    return f"<h2>Turn {index}</h2>{body}{_tools_block(event)}{_tool_sections(pairs)}{raw_block}"
 
 
 def _tools_block(event: dict[str, object]) -> str:
@@ -177,6 +195,133 @@ def _tools_block(event: dict[str, object]) -> str:
     if not isinstance(tools, list):
         return f"<h3>Tools</h3>{_plain(tools)}"
     return "<h3>Tools</h3>" + "".join(_schema_block(tool) for tool in tools)
+
+
+def _pair_tool_uses(
+    events: list[dict[str, object] | None],
+) -> list[list[tuple[dict[str, object], dict[str, object] | None]]]:
+    """Match each turn's calls to tool results by id, then by order.
+
+    Results are the tool-role messages in ``messages_sent``. A repeated
+    ``tool_call_id`` is kept once, from the turn that first records it.
+    """
+    results = _tool_results(events)
+    used = [False] * len(results)
+    paired: list[list[tuple[dict[str, object], dict[str, object] | None]]] = []
+    for event in events:
+        turn = [
+            (call, _take_result(results, used, call.get("tool_call_id")))
+            for call in _assistant_calls(event)
+        ]
+        paired.append(turn)
+    _fill_by_order(paired, results, used)
+    return paired
+
+
+def _assistant_calls(event: dict[str, object] | None) -> list[dict[str, object]]:
+    """Return tool calls on this turn's assistant message."""
+    if not isinstance(event, dict):
+        return []
+    assistant = event.get("assistant")
+    if not isinstance(assistant, dict):
+        return []
+    calls = assistant.get("tool_calls")
+    if not isinstance(calls, list):
+        return []
+    return [call for call in calls if isinstance(call, dict)]
+
+
+def _tool_results(events: list[dict[str, object] | None]) -> list[dict[str, object]]:
+    """Return tool-role messages in run order, once per ``tool_call_id``."""
+    seen: set[str] = set()
+    results: list[dict[str, object]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        messages = event.get("messages_sent")
+        if not isinstance(messages, list):
+            continue
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                continue
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and call_id != "":
+                if call_id in seen:
+                    continue
+                seen.add(call_id)
+            results.append(message)
+    return results
+
+
+def _take_result(
+    results: list[dict[str, object]],
+    used: list[bool],
+    call_id: object,
+) -> dict[str, object] | None:
+    """Take the unused result whose ``tool_call_id`` equals ``call_id``."""
+    if not isinstance(call_id, str) or call_id == "":
+        return None
+    for index, result in enumerate(results):
+        if used[index] or result.get("tool_call_id") != call_id:
+            continue
+        used[index] = True
+        return result
+    return None
+
+
+def _fill_by_order(
+    paired: list[list[tuple[dict[str, object], dict[str, object] | None]]],
+    results: list[dict[str, object]],
+    used: list[bool],
+) -> None:
+    """Give each still-unmatched call the next unused result."""
+    pending = [result for result, taken in zip(results, used, strict=True) if not taken]
+    cursor = 0
+    for turn in paired:
+        for index, (call, result) in enumerate(turn):
+            if result is not None or cursor == len(pending):
+                continue
+            turn[index] = (call, pending[cursor])
+            cursor += 1
+
+
+def _tool_sections(
+    pairs: list[tuple[dict[str, object], dict[str, object] | None]],
+) -> str:
+    """Render tool calls and the results matched to them."""
+    if not pairs:
+        return ""
+    call_blocks: list[str] = []
+    result_blocks: list[str] = []
+    for call, result in pairs:
+        call_blocks.append(f"<div>{_call_block(call)}</div>")
+        result_blocks.append(f"<div>{_result_block(result)}</div>")
+    return (
+        "<h3>Tool calls</h3>"
+        + "".join(call_blocks)
+        + "<h3>Tool results</h3>"
+        + "".join(result_blocks)
+    )
+
+
+def _call_block(call: dict[str, object]) -> str:
+    """Render one tool call's name, id, and arguments."""
+    return (
+        f"<h4>{_escape(call.get('tool_name'))}</h4>"
+        f"<p>{_escape(call.get('tool_call_id'))}</p>"
+        f"<pre>{_escape(call.get('arguments'))}</pre>"
+    )
+
+
+def _result_block(result: dict[str, object] | None) -> str:
+    """Render one tool result. A call that was not run is null."""
+    if result is None:
+        return "<pre>null</pre>"
+    return (
+        f"<h4>{_escape(result.get('tool_name'))}</h4>"
+        f"<p>{_escape(result.get('tool_call_id'))}</p>"
+        f"<pre>{_escape(result.get('content'))}</pre>"
+    )
 
 
 def _schema_block(tool: object) -> str:
