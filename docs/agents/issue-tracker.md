@@ -30,8 +30,6 @@ When set to `yes`, PRs run through the same labels and states as issues, using t
 
 GitHub shares one number space across issues and PRs, so a bare `#42` may be either: resolve with `gh pr view 42` and fall back to `gh issue view 42`.
 
-Bots never merge, approve, close pull requests, or push to `main`.
-
 ## When a skill says "publish to the issue tracker"
 
 Create a GitHub issue in `themayukhbasu/peekaboo`.
@@ -45,10 +43,9 @@ Read it as in **Read an issue** above.
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
 
 - **Map**: a single issue labelled `wayfinder:map`, holding the Notes / Decisions-so-far / Fog body. `gh issue create --label wayfinder:map`.
-- **Child ticket**: an issue linked to the map as a GitHub sub-issue (see **Make an issue a sub-issue of a parent**). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev. A map and its children carry `wayfinder:*` labels and never `ready-for-agent`. A `wayfinder:research` ticket also carries `ready-for-researcher` when it is ready for the researcher bot (see `triage-labels.md`).
-- **HITL is the owner.** `wayfinder:grilling`, `wayfinder:prototype`, and a HITL `wayfinder:task` need the owner live. Bots never claim, resolve, or close them. `wayfinder:research` is AFK. A `wayfinder:task` is AFK only when an agent can do the work without the owner.
-- **Build tickets** are separate issues labelled `ready-for-agent` (see `triage-labels.md`). The researcher queue is `ready-for-researcher`, including ad-hoc research that is not a wayfinder ticket.
+- **Child ticket**: an issue linked to the map as a GitHub sub-issue (see **Make an issue a sub-issue of a parent**). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev. A map and its children carry `wayfinder:*` labels.
+- **HITL is the owner.** `wayfinder:grilling`, `wayfinder:prototype`, and a HITL `wayfinder:task` need the owner live.
 - **Blocking**: see **Blocking** under Conventions.
-- **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (see **Count open blockers**, or an open issue in the `Blocked by` line) or an assignee; first in map order wins. Skip HITL tickets when the session is a bot.
+- **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (see **Count open blockers**, or an open issue in the `Blocked by` line) or an assignee; first in map order wins.
 - **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write. Skip this for a HITL ticket.
 - **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far. Skip this for a HITL ticket.
