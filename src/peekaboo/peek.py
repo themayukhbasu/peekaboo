@@ -162,7 +162,32 @@ def _turn(index: int, line: str) -> str:
     raw_block = (
         f"<details><summary>Raw response</summary><pre>{_escape(shown)}</pre></details>"
     )
-    return f"<h2>Turn {index}</h2>{body}{raw_block}"
+    return f"<h2>Turn {index}</h2>{body}{_tools_block(event)}{raw_block}"
+
+
+def _tools_block(event: dict[str, object]) -> str:
+    """Render the ``tools`` schema when this turn recorded one.
+
+    Chat turns omit the field, so they gain no block. The schema is the
+    harness fields ``name``, ``description``, and ``parameters``.
+    """
+    if "tools" not in event:
+        return ""
+    tools = event["tools"]
+    if not isinstance(tools, list):
+        return f"<h3>Tools</h3>{_plain(tools)}"
+    return "<h3>Tools</h3>" + "".join(_schema_block(tool) for tool in tools)
+
+
+def _schema_block(tool: object) -> str:
+    """Render one tool schema."""
+    if not isinstance(tool, dict):
+        return _plain(tool)
+    return (
+        f"<h4>{_escape(tool.get('name'))}</h4>"
+        f"<pre>{_escape(tool.get('description'))}</pre>"
+        f"<pre>{_escape(tool.get('parameters'))}</pre>"
+    )
 
 
 def _pairs(value: object) -> str:

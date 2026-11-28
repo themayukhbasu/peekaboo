@@ -21,10 +21,12 @@ from pathlib import Path
 from peekaboo.cli import main
 from peekaboo.config import Config
 from peekaboo.peek import bind
+from peekaboo.run import run
+from peekaboo.tools.read_file import read_file
 
 
 def _event(content: str, reply: str, raw: object) -> str:
-    """Return one chat-shaped JSONL line, including an ignored tools key."""
+    """Return one chat-shaped JSONL line. Chat omits ``tools``."""
     return json.dumps(
         {
             "model": "llama3.2",
@@ -33,7 +35,6 @@ def _event(content: str, reply: str, raw: object) -> str:
             "stop_reason": "stop",
             "error": None,
             "raw_response": raw,
-            "tools": [{"name": "read_file"}],
         }
     )
 
@@ -126,11 +127,48 @@ class PeekTests(unittest.TestCase):
         self.assertNotIn("<script>", body)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
         self.assertNotIn("read_file", body)
+        self.assertNotIn("<h3>Tools</h3>", body)
         self.assertNotIn("<details open", body)
         self.assertEqual(body.count("<details>"), 2)
         self.assertLess(body.index("<details>"), body.index("RAW-ONE"))
         self.assertLess(body.index("RAW-ONE"), body.index("RAW-TWO"))
         self.assertIn("<title>Peek</title>", body)
+
+    def test_agent_run_shows_the_tools_schema(self) -> None:
+        """An agent run page shows the schema the loop recorded."""
+        fixtures = Path(__file__).parent / "fixtures"
+        pending = [
+            (200, (fixtures / "ollama_one_tool_call.json").read_bytes()),
+            (200, (fixtures / "ollama_chat_nostream.json").read_bytes()),
+        ]
+
+        def post(url: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+            """Return the next canned provider response."""
+            del url, body, timeout
+            return pending.pop(0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.txt").write_text("PEEK-FILE-TEXT\n", encoding="utf-8")
+            runs = root / "runs"
+            run(
+                [{"role": "user", "content": "Read a.txt"}],
+                [read_file],
+                config=Config(runs_dir=runs),
+                transport=post,
+                workspace=root,
+            )
+            name = next(runs.iterdir()).name
+            with _Peek(runs) as peek:
+                status, page = peek.get(f"/runs/{name}")
+        self.assertEqual(status, 200)
+        tools = page.split("<h3>Tools</h3>", 1)[1].split("<details>", 1)[0]
+        self.assertIn("read_file", tools)
+        self.assertIn("Read a UTF-8 text file inside the workspace.", tools)
+        self.assertIn("Path of the file inside the workspace.", tools)
+        self.assertNotIn("done_reason", tools)
+        self.assertNotIn("function", tools)
+        self.assertEqual(page.count("<h3>Tools</h3>"), 2)
 
     def test_requests_stay_inside_the_runs_directory(self) -> None:
         """Traversal and symlinks cannot read a file outside the runs directory."""
