@@ -138,7 +138,7 @@ def _run(path: Path) -> str:
     if not lines:
         parts.append("<p>No turns.</p>")
     events = [_event_object(line) for line in lines]
-    paired = _pair_tool_uses(events)
+    paired = _pair_calls_with_results(events)
     parts.extend(
         _turn(index, event, pairs)
         for index, (event, pairs) in enumerate(
@@ -159,12 +159,18 @@ def _event_object(line: str) -> dict[str, object] | None:
     return None
 
 
+_Pair = tuple[dict[str, object], dict[str, object] | None]
+
+
 def _turn(
     index: int,
     event: dict[str, object] | None,
-    pairs: list[tuple[dict[str, object], dict[str, object] | None]],
+    pairs: list[_Pair],
 ) -> str:
-    """Render one turn, or a short note when the line is not an object."""
+    """Render one turn, or a short note when the line is not an object.
+
+    ``pairs`` are this turn's tool calls and the results matched by id.
+    """
     if not isinstance(event, dict):
         return f"<h2>Turn {index}</h2><p>This line is not valid JSON.</p>"
     raw = event.get("raw_response")
@@ -180,7 +186,10 @@ def _turn(
     raw_block = (
         f"<details><summary>Raw response</summary><pre>{_escape(shown)}</pre></details>"
     )
-    return f"<h2>Turn {index}</h2>{body}{_tools_block(event)}{_tool_sections(pairs)}{raw_block}"
+    return (
+        f"<h2>Turn {index}</h2>{body}{_tools_block(event)}"
+        f"{_tool_sections(pairs)}{raw_block}"
+    )
 
 
 def _tools_block(event: dict[str, object]) -> str:
@@ -197,97 +206,65 @@ def _tools_block(event: dict[str, object]) -> str:
     return "<h3>Tools</h3>" + "".join(_schema_block(tool) for tool in tools)
 
 
-def _pair_tool_uses(
+def _pair_calls_with_results(
     events: list[dict[str, object] | None],
-) -> list[list[tuple[dict[str, object], dict[str, object] | None]]]:
-    """Match each turn's calls to tool results by id, then by order.
-
-    Results are the tool-role messages in ``messages_sent``. A repeated
-    ``tool_call_id`` is kept once, from the turn that first records it.
-    """
+) -> list[list[_Pair]]:
+    """Match each tool call to the result that shares its id, or ``None``."""
     results = _tool_results(events)
-    used = [False] * len(results)
-    paired: list[list[tuple[dict[str, object], dict[str, object] | None]]] = []
-    for event in events:
-        turn = [
-            (call, _take_result(results, used, call.get("tool_call_id")))
+    return [
+        [
+            (call, _take_result(results, call.get("tool_call_id")))
             for call in _assistant_calls(event)
         ]
-        paired.append(turn)
-    _fill_by_order(paired, results, used)
-    return paired
+        for event in events
+    ]
 
 
 def _assistant_calls(event: dict[str, object] | None) -> list[dict[str, object]]:
     """Return tool calls on this turn's assistant message."""
-    if not isinstance(event, dict):
-        return []
-    assistant = event.get("assistant")
-    if not isinstance(assistant, dict):
-        return []
-    calls = assistant.get("tool_calls")
+    assistant = event.get("assistant") if isinstance(event, dict) else None
+    calls = assistant.get("tool_calls") if isinstance(assistant, dict) else None
     if not isinstance(calls, list):
         return []
     return [call for call in calls if isinstance(call, dict)]
 
 
 def _tool_results(events: list[dict[str, object] | None]) -> list[dict[str, object]]:
-    """Return tool-role messages in run order, once per ``tool_call_id``."""
-    seen: set[str] = set()
+    """Return tool messages new since the previous turn.
+
+    Each turn's ``messages_sent`` replays the full history, so only the
+    tail past the previous length is new.
+    """
     results: list[dict[str, object]] = []
+    previous_length = 0
     for event in events:
-        if not isinstance(event, dict):
-            continue
-        messages = event.get("messages_sent")
+        messages = event.get("messages_sent") if isinstance(event, dict) else None
         if not isinstance(messages, list):
             continue
-        for message in messages:
-            if not isinstance(message, dict) or message.get("role") != "tool":
-                continue
-            call_id = message.get("tool_call_id")
-            if isinstance(call_id, str) and call_id != "":
-                if call_id in seen:
-                    continue
-                seen.add(call_id)
-            results.append(message)
+        start = previous_length if previous_length <= len(messages) else 0
+        previous_length = len(messages)
+        results.extend(
+            message
+            for message in messages[start:]
+            if isinstance(message, dict) and message.get("role") == "tool"
+        )
     return results
 
 
 def _take_result(
     results: list[dict[str, object]],
-    used: list[bool],
     call_id: object,
 ) -> dict[str, object] | None:
-    """Take the unused result whose ``tool_call_id`` equals ``call_id``."""
+    """Remove the first result whose ``tool_call_id`` equals ``call_id``."""
     if not isinstance(call_id, str) or call_id == "":
         return None
     for index, result in enumerate(results):
-        if used[index] or result.get("tool_call_id") != call_id:
-            continue
-        used[index] = True
-        return result
+        if result.get("tool_call_id") == call_id:
+            return results.pop(index)
     return None
 
 
-def _fill_by_order(
-    paired: list[list[tuple[dict[str, object], dict[str, object] | None]]],
-    results: list[dict[str, object]],
-    used: list[bool],
-) -> None:
-    """Give each still-unmatched call the next unused result."""
-    pending = [result for result, taken in zip(results, used, strict=True) if not taken]
-    cursor = 0
-    for turn in paired:
-        for index, (call, result) in enumerate(turn):
-            if result is not None or cursor == len(pending):
-                continue
-            turn[index] = (call, pending[cursor])
-            cursor += 1
-
-
-def _tool_sections(
-    pairs: list[tuple[dict[str, object], dict[str, object] | None]],
-) -> str:
+def _tool_sections(pairs: list[_Pair]) -> str:
     """Render tool calls and the results matched to them."""
     if not pairs:
         return ""
