@@ -25,6 +25,63 @@ from peekaboo.run import run
 from peekaboo.tools.read_file import read_file
 
 
+def _tool_call(call_id: str, path: str) -> dict[str, object]:
+    """One harness tool call, the shape ``run`` writes on ``assistant``."""
+    return {
+        "tool_name": "read_file",
+        "tool_call_id": call_id,
+        "arguments": {"path": path},
+    }
+
+
+def _tool_result(call_id: str, content: str) -> dict[str, str]:
+    """One tool-role message, the shape ``run`` appends to ``messages_sent``."""
+    return {
+        "role": "tool",
+        "content": content,
+        "tool_name": "read_file",
+        "tool_call_id": call_id,
+    }
+
+
+def _recorded(
+    messages: list[object],
+    assistant: dict[str, object],
+    stop_reason: str = "tool_calls",
+) -> dict[str, object]:
+    """One agent turn object with the harness keys ``run`` writes."""
+    return {
+        "model": "llama3.2",
+        "messages_sent": messages,
+        "assistant": assistant,
+        "stop_reason": stop_reason,
+        "error": None,
+        "raw_response": None,
+        "tools": [{"name": "read_file", "description": "Read.", "parameters": {}}],
+    }
+
+
+def _agent_jsonl(
+    batches: list[tuple[list[dict[str, object]], list[dict[str, str]]]],
+) -> str:
+    """JSONL where each later turn replays ``messages_sent`` and adds results."""
+    history: list[object] = [{"role": "user", "content": "go"}]
+    events: list[dict[str, object]] = []
+    for calls, results in batches:
+        assistant = {"role": "assistant", "content": "", "tool_calls": calls}
+        events.append(_recorded(list(history), assistant))
+        history.extend((assistant, *results))
+    done = {"role": "assistant", "content": "done"}
+    events.append(_recorded(list(history), done, "stop"))
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+def _turn_results(page: str, turn: int) -> str:
+    """Return the Tool results HTML on ``Turn {turn}``."""
+    block = page.split(f"<h2>Turn {turn}</h2>", 1)[1].split("<h2>", 1)[0]
+    return block.split("<h3>Tool results</h3>", 1)[1].split("<details>", 1)[0]
+
+
 def _event(content: str, reply: str, raw: object) -> str:
     """Return one chat-shaped JSONL line. Chat omits ``tools``."""
     return json.dumps(
@@ -82,6 +139,16 @@ class _Peek:
 class PeekTests(unittest.TestCase):
     """HTTP checks for the runs list and one run page."""
 
+    def _page(self, text: str) -> str:
+        """Serve one JSONL run and return its HTML."""
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory)
+            (runs / "run.jsonl").write_text(text, encoding="utf-8")
+            with _Peek(runs) as peek:
+                status, body = peek.get("/runs/run.jsonl")
+        self.assertEqual(status, 200)
+        return body
+
     def test_index_links_are_filenames_only(self) -> None:
         """The first page links JSONL filenames and not their prompts."""
         with tempfile.TemporaryDirectory() as directory:
@@ -128,6 +195,8 @@ class PeekTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body)
         self.assertNotIn("read_file", body)
         self.assertNotIn("<h3>Tools</h3>", body)
+        self.assertNotIn("<h3>Tool calls</h3>", body)
+        self.assertNotIn("<h3>Tool results</h3>", body)
         self.assertNotIn("<details open", body)
         self.assertEqual(body.count("<details>"), 2)
         self.assertLess(body.index("<details>"), body.index("RAW-ONE"))
@@ -169,6 +238,81 @@ class PeekTests(unittest.TestCase):
         self.assertNotIn("done_reason", tools)
         self.assertNotIn("function", tools)
         self.assertEqual(page.count("<h3>Tools</h3>"), 2)
+        calls = page.split("<h3>Tool calls</h3>", 1)[1].split(
+            "<h3>Tool results</h3>", 1
+        )[0]
+        results = page.split("<h3>Tool results</h3>", 1)[1].split("<h2>", 1)[0]
+        self.assertIn("call_a1b2c3d4", calls)
+        self.assertIn("a.txt", calls)
+        self.assertIn("call_a1b2c3d4", results)
+        self.assertIn("PEEK-FILE-TEXT", results)
+
+    def test_tool_results_follow_the_call_id(self) -> None:
+        """A later result is shown with the call that shares its id."""
+        calls = [_tool_call("call_second", "b.txt"), _tool_call("call_first", "a.txt")]
+        results = [
+            _tool_result("call_first", "FIRST-RESULT"),
+            _tool_result("call_second", "SECOND-RESULT"),
+        ]
+        got = _turn_results(self._page(_agent_jsonl([(calls, results)])), 1)
+        self.assertLess(got.index("SECOND-RESULT"), got.index("FIRST-RESULT"))
+        self.assertLess(got.index("call_second"), got.index("SECOND-RESULT"))
+
+    def test_two_calls_that_share_an_id_each_keep_a_result(self) -> None:
+        """Two calls with one id show both later results, in call order."""
+        calls = [_tool_call("call_same", "a.txt"), _tool_call("call_same", "b.txt")]
+        results = [
+            _tool_result("call_same", "RESULT-ONE <file>"),
+            _tool_result("call_same", "RESULT-TWO"),
+        ]
+        got = _turn_results(self._page(_agent_jsonl([(calls, results)])), 1)
+        self.assertLess(got.index("RESULT-ONE"), got.index("RESULT-TWO"))
+        self.assertEqual(got.count("RESULT-TWO"), 1)
+        self.assertIn("&lt;file&gt;", got)
+        self.assertNotIn("<file>", got)
+        self.assertNotIn("<pre>null</pre>", got)
+
+    def test_a_replayed_id_keeps_the_result_from_its_own_turn(self) -> None:
+        """Turn 3 replays RESULT-A and adds RESULT-B. Each is shown once."""
+        first_turn = (
+            [_tool_call("call_again", "a.txt")],
+            [_tool_result("call_again", "RESULT-A")],
+        )
+        second_turn = (
+            [_tool_call("call_again", "b.txt")],
+            [_tool_result("call_again", "RESULT-B")],
+        )
+        page = self._page(_agent_jsonl([first_turn, second_turn]))
+        first = _turn_results(page, 1)
+        second = _turn_results(page, 2)
+        self.assertEqual(first.count("RESULT-A"), 1)
+        self.assertNotIn("RESULT-B", first)
+        self.assertEqual(second.count("RESULT-B"), 1)
+        self.assertNotIn("RESULT-A", second)
+        self.assertEqual(page.count("<h3>Tool results</h3>"), 2)
+
+    def test_more_calls_than_results_leave_the_rest_null(self) -> None:
+        """One later result leaves the extra call null."""
+        calls = [_tool_call("call_a", "a.txt"), _tool_call("call_b", "b.txt")]
+        got = _turn_results(
+            self._page(_agent_jsonl([(calls, [_tool_result("call_a", "ONLY-A")])])),
+            1,
+        )
+        self.assertLess(got.index("ONLY-A"), got.index("<pre>null</pre>"))
+        self.assertEqual(got.count("<pre>null</pre>"), 1)
+
+    def test_a_call_with_no_result_shows_null(self) -> None:
+        """A recorded call that was not run shows a null result."""
+        call = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_tool_call("call_only", "a.txt")],
+        }
+        sent = [{"role": "user", "content": "go"}]
+        page = self._page(json.dumps(_recorded(sent, call, "max_turns")) + "\n")
+        got = _turn_results(page, 1)
+        self.assertIn("call_only", page.split("<h3>Tool calls</h3>", 1)[1])
+        self.assertIn("<pre>null</pre>", got)
 
     def test_requests_stay_inside_the_runs_directory(self) -> None:
         """Traversal and symlinks cannot read a file outside the runs directory."""

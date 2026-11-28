@@ -137,16 +137,40 @@ def _run(path: Path) -> str:
     parts = [f'<p><a href="/">Runs</a></p><h1>{title}</h1>']
     if not lines:
         parts.append("<p>No turns.</p>")
-    parts.extend(_turn(index, line) for index, line in enumerate(lines, start=1))
+    events = [_event_object(line) for line in lines]
+    paired = _pair_calls_with_results(events)
+    parts.extend(
+        _turn(index, event, pairs)
+        for index, (event, pairs) in enumerate(
+            zip(events, paired, strict=True), start=1
+        )
+    )
     return "".join(parts)
 
 
-def _turn(index: int, line: str) -> str:
-    """Render one turn, or a short note when the line is not an object."""
+def _event_object(line: str) -> dict[str, object] | None:
+    """Return the JSON object on ``line``, or ``None`` when it is not one."""
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
-        event = None
+        return None
+    if isinstance(event, dict):
+        return event
+    return None
+
+
+_Pair = tuple[dict[str, object], dict[str, object] | None]
+
+
+def _turn(
+    index: int,
+    event: dict[str, object] | None,
+    pairs: list[_Pair],
+) -> str:
+    """Render one turn, or a short note when the line is not an object.
+
+    ``pairs`` are this turn's tool calls and the results matched by id.
+    """
     if not isinstance(event, dict):
         return f"<h2>Turn {index}</h2><p>This line is not valid JSON.</p>"
     raw = event.get("raw_response")
@@ -162,7 +186,10 @@ def _turn(index: int, line: str) -> str:
     raw_block = (
         f"<details><summary>Raw response</summary><pre>{_escape(shown)}</pre></details>"
     )
-    return f"<h2>Turn {index}</h2>{body}{_tools_block(event)}{raw_block}"
+    return (
+        f"<h2>Turn {index}</h2>{body}{_tools_block(event)}"
+        f"{_tool_sections(pairs)}{raw_block}"
+    )
 
 
 def _tools_block(event: dict[str, object]) -> str:
@@ -177,6 +204,101 @@ def _tools_block(event: dict[str, object]) -> str:
     if not isinstance(tools, list):
         return f"<h3>Tools</h3>{_plain(tools)}"
     return "<h3>Tools</h3>" + "".join(_schema_block(tool) for tool in tools)
+
+
+def _pair_calls_with_results(
+    events: list[dict[str, object] | None],
+) -> list[list[_Pair]]:
+    """Match each tool call to the result that shares its id, or ``None``."""
+    results = _tool_results(events)
+    return [
+        [
+            (call, _take_result(results, call.get("tool_call_id")))
+            for call in _assistant_calls(event)
+        ]
+        for event in events
+    ]
+
+
+def _assistant_calls(event: dict[str, object] | None) -> list[dict[str, object]]:
+    """Return tool calls on this turn's assistant message."""
+    assistant = event.get("assistant") if isinstance(event, dict) else None
+    calls = assistant.get("tool_calls") if isinstance(assistant, dict) else None
+    if not isinstance(calls, list):
+        return []
+    return [call for call in calls if isinstance(call, dict)]
+
+
+def _tool_results(events: list[dict[str, object] | None]) -> list[dict[str, object]]:
+    """Return tool messages new since the previous turn.
+
+    Each turn's ``messages_sent`` replays the full history, so only the
+    tail past the previous length is new.
+    """
+    results: list[dict[str, object]] = []
+    previous_length = 0
+    for event in events:
+        messages = event.get("messages_sent") if isinstance(event, dict) else None
+        if not isinstance(messages, list):
+            continue
+        start = previous_length if previous_length <= len(messages) else 0
+        previous_length = len(messages)
+        results.extend(
+            message
+            for message in messages[start:]
+            if isinstance(message, dict) and message.get("role") == "tool"
+        )
+    return results
+
+
+def _take_result(
+    results: list[dict[str, object]],
+    call_id: object,
+) -> dict[str, object] | None:
+    """Remove the first result whose ``tool_call_id`` equals ``call_id``."""
+    if not isinstance(call_id, str) or call_id == "":
+        return None
+    for index, result in enumerate(results):
+        if result.get("tool_call_id") == call_id:
+            return results.pop(index)
+    return None
+
+
+def _tool_sections(pairs: list[_Pair]) -> str:
+    """Render tool calls and the results matched to them."""
+    if not pairs:
+        return ""
+    call_blocks: list[str] = []
+    result_blocks: list[str] = []
+    for call, result in pairs:
+        call_blocks.append(f"<div>{_call_block(call)}</div>")
+        result_blocks.append(f"<div>{_result_block(result)}</div>")
+    return (
+        "<h3>Tool calls</h3>"
+        + "".join(call_blocks)
+        + "<h3>Tool results</h3>"
+        + "".join(result_blocks)
+    )
+
+
+def _call_block(call: dict[str, object]) -> str:
+    """Render one tool call's name, id, and arguments."""
+    return (
+        f"<h4>{_escape(call.get('tool_name'))}</h4>"
+        f"<p>{_escape(call.get('tool_call_id'))}</p>"
+        f"<pre>{_escape(call.get('arguments'))}</pre>"
+    )
+
+
+def _result_block(result: dict[str, object] | None) -> str:
+    """Render one tool result. A call that was not run is null."""
+    if result is None:
+        return "<pre>null</pre>"
+    return (
+        f"<h4>{_escape(result.get('tool_name'))}</h4>"
+        f"<p>{_escape(result.get('tool_call_id'))}</p>"
+        f"<pre>{_escape(result.get('content'))}</pre>"
+    )
 
 
 def _schema_block(tool: object) -> str:
